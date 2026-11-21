@@ -8,9 +8,10 @@
 // loopback inside the firmware; they run only with J5 out, tile power and every tile off, and
 // (Linux) no pacman server running, which owns the DMA and the RX/TX configuration:
 // Every register written is saved first and restored at the end (also on Ctrl-C or kill, Linux),
-// except the counters (RX, TX and timing unit: zeroed or advanced), the timestamp (restarted by the
-// marker 0 check), and the DMA rings (reset; the servers set them up again when started).  Pokes go
-// to markers only, never to G or H (the tile outputs).
+// except the counters (RX, TX and timing unit: zeroed, advanced or saturated), the timestamp
+// (restarted by the marker 0 check), the ADC and LA capture buffers, and the DMA rings (reset; the
+// servers set them up again when started).  Pokes go to markers only, never to G or H (the tile
+// outputs);  the ADC checks use the emulator, the LA checks internal lanes only.
 //
 // typical usage:
 // /etc/init.d/pacman_server stop;  pacman_fwcheck;  /etc/init.d/pacman_server start
@@ -28,6 +29,9 @@
 #include "dma.h"
 #include "atc.h"
 #include "jumper.h"
+#include "adc.h"
+#include "la.h"
+#include "capture.h"
 
 #ifdef _LINUX
   #include <time.h>
@@ -50,6 +54,8 @@
 #define TX_UART(u, reg) (SCOPE_TX + ((u) << 8) + (reg))
 #define ATC(reg)  (C_SCOPE_ATC + (reg))
 #define GLB(reg)  (SCOPE_GLOBAL + (reg))
+#define ADC(reg)  (SCOPE_ADC + (reg))
+#define LA(reg)   (SCOPE_LA + (reg))
 
 // ------------------------------------------------------------------------------------------------------------
 // requirements and results
@@ -68,25 +74,45 @@ static req_t REQS[] = {
   {"TX-1.1",  "the channels of the mask send their own word;  the others stay idle"},
   {"TX-1.2",  "all 40 channels can send at once"},
   {"TX-1.3",  "back-to-back packets are sent in order, no word dropped or repeated"},
+  {"TX-1.4",  "DELAY 0:  all 40 UARTs send back to back, at the full rate"},
   {"TX-2.1",  "a frame is start bit, 64 data bits, stop bit:  66 bit periods"},
   {"TX-3.1",  "STARTS and BEATS count frames and hand-overs;  ZERO_CNTS clears them"},
-  {"TX-3.2",  "LOOK shows the word last loaded"},
+  {"TX-3.2",  "LOOK shows the selected UART's word in the output buffer"},
+  {"TX-3.4",  "the TX counters stop at 0xFFFF"},
   {"RX-1.1",  "a word comes out as header, timestamp, data, then the trailer"},
   {"RX-1.2",  "words on several channels at once:  channel order, one packet"},
   {"RX-1.3",  "every data bit arrives as sent"},
   {"RX-1.4",  "the header carries word type, PACMAN id, channel id"},
+  {"RX-1.5",  "the trailer:  EOP_HEADER with the PACMAN id, the word count"},
+  {"RX-2.1",  "MODE 1 samples PHASE after the start bit's edge"},
   {"RX-2.4",  "MODE 0 turns a channel off;  INPUT selects the line"},
+  {"RX-2.5",  "MODE 2 samples at PHASE in the BAUD period"},
   {"RX-3.2",  "BUFFER_CONFIG's maximum closes a packet"},
   {"RX-3.3",  "BUFFER_CONFIG's timeout lets later words join the open packet"},
+  {"RX-3.5",  "40 UARTs at the full rate lose no word"},
   {"RX-4.1",  "heartbeat words every HEARTBEAT_CONFIG clocks"},
   {"RX-4.3",  "a word for each marker 2 and 3 pulse"},
   {"RX-5.1",  "a channel on the test pattern receives the pattern word"},
   {"RX-6.1",  "the RX counters count their events;  ZERO_CNTS clears them"},
   {"RX-6.2",  "LOOK shows the last word received"},
+  {"RX-6.5",  "the RX counters stop at 0xFFFF"},
   {"ATC-1.2", "the timestamp counts UART periods, and reaches the RX unit"},
   {"ATC-1.3", "marker 0 restarts the timestamp"},
   {"ATC-2.2", "a stimulus reaches the markers of its destination"},
   {"ATC-5.1", "the counters latch edges;  START, STOP, CLEAR act on all"},
+  {"ADC-1.1", "STATUS reads 0x00000ADC"},
+  {"ADC-1.3", "the emulator steps by STEP every PERIOD clocks, wrapping;  PERIOD 0 holds"},
+  {"ADC-2.1", "the comparator follows the signal with hysteresis"},
+  {"ADC-3.1", "one sample every PERIOD clocks, in time order (none for PERIOD 0)"},
+  {"ADC-3.2", "POST samples follow the trigger;  earlier samples wrap around the buffer"},
+  {"ADC-3.3", "the trigger:  FORCE, an edge of a sample bit, or the cross trigger;  its timestamp"},
+  {"ADC-3.4", "acquisition disabled:  nothing written, the trigger as usual"},
+  {"LA-2.1",  "one sample every PERIOD clocks, free running or BAUD locked (none for PERIOD 0)"},
+  {"LA-2.2",  "POST samples follow the trigger;  earlier samples wrap around the buffer"},
+  {"LA-2.4",  "acquisition disabled:  nothing written, the trigger as usual"},
+  {"MON-1.1", "an ATC marker triggers the LA, recorded there once"},
+  {"MON-1.2", "each monitor's trigger reaches the other's capture, same timestamp, once per ARM"},
+  {"MON-1.3", "the LA with acquisition disabled still passes its trigger on"},
 };
 #define NREQ (sizeof(REQS) / sizeof(REQS[0]))
 
@@ -144,7 +170,7 @@ static uint64_t now_us(void){
 static hw_val_t timestamp(void) { return rd(ATC(C_ADDR_ATC_TIMESTAMP)); }
 
 // saved registers, restored at the end
-#define MAX_SAVED 160
+#define MAX_SAVED 200
 static struct { hw_addr_t a; hw_val_t v; } G_SAVED[MAX_SAVED];
 static unsigned G_NSAVED = 0;
 
@@ -185,6 +211,14 @@ static void save_all(void){
   for (unsigned i = 0; i < sizeof(rxc)/sizeof(rxc[0]); i++) save(RX_COMMON + rxc[i]);
   for (unsigned i = 0; i < sizeof(atc)/sizeof(atc[0]); i++) save(ATC(atc[i]));
   save(TX_COMMON + C_ADDR_TX_LOOK_SELECT);
+  static const hw_addr_t adc[] = {C_ADDR_ADC_EMUL_MIN, C_ADDR_ADC_EMUL_MAX, C_ADDR_ADC_EMUL_STEP, C_ADDR_ADC_EMUL_PERIOD,
+                                  C_ADDR_ADC_MUX_SELECT, C_ADDR_ADC_CMP_THRESH, C_ADDR_ADC_CMP_SWING};
+  static const hw_addr_t cap[] = {C_ADDR_CAP_PERIOD, C_ADDR_CAP_MODE, C_ADDR_CAP_TRIG, C_ADDR_CAP_POST};
+  for (unsigned i = 0; i < sizeof(adc)/sizeof(adc[0]); i++) save(ADC(adc[i]));
+  for (unsigned i = 0; i < sizeof(cap)/sizeof(cap[0]); i++){ save(ADC(cap[i])); save(LA(cap[i])); }
+  save(LA(C_ADDR_LA_PHASE));
+  for (unsigned x = 0; x < 4; x++) save(LA(C_ADDR_LA_TILE_A + 4*x));
+  for (unsigned n = 0; n < 8; n++) save(LA(C_ADDR_LA_MUX_SELECT_A + 4*n));
   for (unsigned u = 0; u < NUART; u++){
     save(RX_UART(u, C_ADDR_RX_UART_CONFIG));
     save(RX_UART(u, C_ADDR_RX_UART_CHAN));
@@ -357,6 +391,9 @@ static void check_bus_read_only(void){
   };
   for (unsigned i = 0; i < sizeof(undef)/sizeof(undef[0]); i++)
     check_eq(rd(undef[i].a), UNDEF, undef[i].what);
+
+  req("ADC-1.1");
+  check_eq(rd(ADC(C_ADDR_ADC_STATUS)), ADC_STATUS_VALUE, "ADC STATUS");
 
   req("REG-1.3");
   check_eq(rd(GLB(C_ADDR_GLOBAL_STATUS)), 0x0000CAFE, "bus works after the timeouts (STATUS)");
@@ -829,6 +866,529 @@ static void check_timestamp_restart(void){
 }
 
 // ------------------------------------------------------------------------------------------------------------
+// data path:  trailer, full rate, the RX sampling modes
+
+static void check_trailer(void){
+  uint64_t w[NUART];
+  const uint64_t mask = (1ULL << 1) | (1ULL << 2);
+  hw_val_t eop = rd(RX_COMMON + C_ADDR_RX_EOP_HEADER);
+  rx_loopback(mask);
+  wr(RX_COMMON + C_ADDR_RX_EOP_HEADER, 0xABCD12E7);      // bits 15-8 replaced by the PACMAN id
+  drain();
+  words_for(7, w);
+  send_packet(mask, w);
+  collect(2000, 1000);
+  wr(RX_COMMON + C_ADDR_RX_EOP_HEADER, eop);
+
+  req("RX-1.5");
+  check(G_NP == 1 && G_NW == 2 && G_BAD == 0, "2 words, one packet:  %u words, %u packets, %u malformed", G_NW, G_NP,
+        G_BAD);
+  if (G_NP == 1){
+    check_eq(G_T[0].eop, 0xABCD0000 | (PACMAN_ID << 8) | 0xE7, "trailer:  EOP_HEADER template, PACMAN id in bits 15-8");
+    check(G_T[0].count == 2 && G_T[0].words == 2, "trailer:  word count %u (2 words)", (unsigned) G_T[0].count);
+  }
+}
+
+// every UART at once, packets queued back to back:  each frame right after the previous stop bit
+static void check_full_rate(void){
+  enum { N = 40 };
+  uint64_t w[NUART];
+  rx_loopback(0xFFFFFFFFFFULL);
+  wr(RX_COMMON + C_ADDR_RX_BUFFER_CONFIG, RX_BUFFER_CONFIG_DAQ);
+  zero_rxtx_counts();
+  drain();
+  for (unsigned k = 0; k < N; k++){ words_for(100 + k, w); queue_packet(0xFFFFFFFFFFULL, w); }
+  start_tx();
+  collect(5000, 2000);
+  hw_val_t bit = rd(ATC(C_ADDR_ATC_CONFIG_BAUD)), uart = rd(ATC(C_ADDR_ATC_CONFIG_UART));
+  hw_val_t want = 66 * bit / uart;
+
+  unsigned in_order = 0, period_ok = 0, lost = 0;
+  for (unsigned u = 0; u < NUART; u++){
+    const word_t * on[N + 4];
+    unsigned n = words_on(u + 1, on, N + 4);
+    int order = (n == N), per = (n == N);
+    for (unsigned i = 0; i < n && i < N; i++){
+      if (data64(on[i]) != word(u, 100 + i)) order = 0;
+      if (i > 0){
+        hw_val_t dt = on[i]->ts - on[i-1]->ts;
+        if (dt + 1 < want || dt > want + 1) per = 0;
+      }
+    }
+    in_order += order;
+    period_ok += per;
+    rx_uart_status_t us;
+    get_rx_uart_status(u, &us);
+    lost += us.lost;
+  }
+  req("TX-1.4");
+  check(period_ok == NUART, "%u packets back to back:  frames %u UART periods apart on %u of 40 UARTs", N,
+        (unsigned) want, period_ok);
+  req("RX-3.5");
+  check(G_NW == N * NUART && in_order == NUART && G_BAD == 0,
+        "full rate:  %u of %u words, every UART's in order on %u of 40, %u malformed packets", G_NW, N * NUART,
+        in_order, G_BAD);
+  check(lost == 0, "full rate:  LOST %u (0)", lost);
+
+  wr(RX_COMMON + C_ADDR_RX_BUFFER_CONFIG, rx_buffer_config(0, 1));
+}
+
+// PHASE sweeps on six UARTs at once:  MODE 1 on UARTs 18-20, MODE 2 on 21-23;  the TX PHASE (0, 3, 6) moves
+// each start bit within the BAUD period.  Per UART and RX PHASE:  intact (no noise, the word once) or noisy.
+static void check_rx_modes(void){
+  const uint64_t W = 0x5555555555555555ULL;              // an edge every bit
+  const uint64_t mask = 0x3FULL << 18;
+  uint64_t w[NUART];
+  unsigned noisy[6] = {0}, edge[6];
+  for (unsigned u = 0; u < NUART; u++) w[u] = W;
+  rx_loopback(mask);
+  for (unsigned i = 0; i < 6; i++) wr(TX_UART(18 + i, C_ADDR_TX_UART_CONFIG), 3 * (i % 3));
+
+  // reference:  MODE 1, PHASE 4;  the start bit's phase from UART_STATUS (EDGE, bits 31-24)
+  drain();
+  send_packet(mask, w);
+  collect(2000, 1000);
+  for (unsigned i = 0; i < 6; i++){
+    rx_uart_status_t us;
+    get_rx_uart_status(18 + i, &us);
+    edge[i] = (us.status >> 24) & 0xFF;
+  }
+
+  for (unsigned p = 0; p < 10; p++){
+    for (unsigned i = 0; i < 6; i++)
+      wr(RX_UART(18 + i, C_ADDR_RX_UART_CONFIG), rx_config(0x0A, 0, i < 3 ? RX_MODE_EDGE : RX_MODE_FIXED,
+                                                           RX_INPUT_LOOPBACK, p));
+    zero_rxtx_counts();
+    drain();
+    send_packet(mask, w);
+    collect(2000, 1000);
+    for (unsigned i = 0; i < 6; i++){
+      unsigned u = 18 + i;
+      rx_uart_status_t us;
+      get_rx_uart_status(u, &us);
+      req(i < 3 ? "RX-2.1" : "RX-2.5");
+      if (us.noise == 0){
+        const word_t * on[4];
+        unsigned n = words_on(u + 1, on, 4);
+        check(n == 1 && data64(on[0]) == W && us.starts == 1 && us.updates == 1 && us.lost == 0 && us.frame_err == 0,
+              "MODE %u, TX PHASE %u, RX PHASE %u:  no noise, the word once (%u words, STARTS %u, FRAME_ERR %u)",
+              1 + i / 3, 3 * (i % 3), p, n, (unsigned) us.starts, (unsigned) us.frame_err);
+      } else {
+        noisy[i] |= 1u << p;
+      }
+    }
+  }
+  for (unsigned i = 0; i < 6; i++)
+    printf("INFO     MODE %u, TX PHASE %u:  edge %u, noisy RX PHASEs 0x%03x\r\n", 1 + i / 3, 3 * (i % 3), edge[i],
+           noisy[i]);
+
+  req("RX-2.1");
+  for (unsigned i = 1; i < 3; i++){
+    check(noisy[i] == noisy[0], "MODE 1, TX PHASE %u:  noisy PHASEs 0x%03x, as at TX PHASE 0 (0x%03x)", 3 * i,
+          noisy[i], noisy[0]);
+    check(edge[i] == (edge[0] + 3 * i) % 10, "MODE 1, TX PHASE %u:  edge %u follows (%u)", 3 * i, edge[i],
+          (edge[0] + 3 * i) % 10);
+  }
+  check(noisy[0] != 0 && noisy[0] != 0x3FF, "MODE 1:  some PHASEs noisy, others intact (0x%03x)", noisy[0]);
+
+  req("RX-2.5");
+  for (unsigned i = 3; i < 6; i++){
+    unsigned want = (1u << ((edge[i] + 8) % 10)) | (1u << ((edge[i] + 9) % 10));
+    check(noisy[i] == want, "MODE 2, TX PHASE %u:  noisy PHASEs 0x%03x, the two before the edge %u (0x%03x)",
+          3 * (i - 3), noisy[i], edge[i], want);
+  }
+  for (unsigned i = 0; i < 6; i++) wr(TX_UART(18 + i, C_ADDR_TX_UART_CONFIG), 6);
+  rx_loopback(0);
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// the monitors:  ADC (emulator only), logic analyzer (internal lanes only), cross triggers
+
+#define CAP_MAX 32768
+static hw_u32_t G_S[CAP_MAX];
+static hw_u32_t G_NS, G_TP;
+static uint64_t G_TTS;
+
+static void cap_config(hw_addr_t scope, hw_u32_t period, hw_u32_t bit, hw_u32_t edge, hw_u32_t cross, hw_u32_t post,
+                       hw_u32_t acquire, hw_u32_t mode_bits){
+  capture_config_t c;
+  c.period = period;  c.trig_bit = bit;  c.trig_edge = edge;  c.cross = cross;  c.post = post;  c.acquire = acquire;
+  capture_configure(scope, &c, mode_bits);
+}
+
+// wait for the capture to finish, then read it into G_S;  0 when done
+static int cap_get(hw_addr_t scope, unsigned timeout_us){
+  G_NS = G_TP = 0;
+  G_TTS = 0;
+  if (capture_wait_done(scope, timeout_us) != 0) return -1;
+  G_NS = capture_read(scope, G_S, CAP_MAX, &G_TP, &G_TTS);
+  return 0;
+}
+
+static void busy_us(unsigned us){ uint64_t t0 = now_us(); while (now_us() - t0 < us) ; }
+
+// the emulator ramp, restarted at min (selecting the pins, then the emulator)
+static void emulator(hw_u32_t min, hw_u32_t max, int step, hw_u32_t period){
+  wr(ADC(C_ADDR_ADC_EMUL_MIN), min);
+  wr(ADC(C_ADDR_ADC_EMUL_MAX), max);
+  wr(ADC(C_ADDR_ADC_EMUL_STEP), (hw_u32_t) step & 0x1FFF);
+  wr(ADC(C_ADDR_ADC_EMUL_PERIOD), period);
+  wr(ADC(C_ADDR_ADC_MUX_SELECT), ADC_MUX_PINS);
+  wr(ADC(C_ADDR_ADC_MUX_SELECT), ADC_MUX_EMULATOR);
+}
+
+// a forced capture of n_us of the ADC (no edge trigger:  bit 31 never changes)
+static void adc_forced(hw_u32_t period, hw_u32_t post, unsigned wait_us){
+  cap_config(SCOPE_ADC, period, 31, CAP_EDGE_RISE, 0, post, 1, 0);
+  capture_arm(SCOPE_ADC);
+  busy_us(wait_us);
+  capture_force(SCOPE_ADC);
+  cap_get(SCOPE_ADC, 100000);
+}
+
+static unsigned d12(unsigned i) { return G_S[i] & ADC_CAP_DATA_MASK; }
+
+static void check_adc(void){
+  hw_u32_t depth = capture_depth(SCOPE_ADC);
+
+  req("ADC-1.3");
+  emulator(0x123, 0x1FF, 3, 0);
+  int hold = 1;
+  for (int k = 0; k < 5; k++){ busy_us(100); if ((rd(ADC(C_ADDR_ADC_LOOK)) & ADC_LOOK_DATA_MASK) != 0x123) hold = 0; }
+  check(hold, "PERIOD 0:  LOOK holds at MIN (0x123)");
+
+  emulator(0x100, 0x13F, 1, 1);
+  adc_forced(1, 0, 20);
+  int ok = G_NS >= 100, wraps = 0, dof = 0;
+  for (unsigned i = 1; i < G_NS; i++){
+    unsigned a = d12(i - 1), b = d12(i);
+    if (b == a + 1) continue;
+    if (a == 0x13F && b == 0x100){ wraps++; continue; }
+    ok = 0;
+  }
+  for (unsigned i = 0; i < G_NS; i++) if (G_S[i] & ADC_CAP_DOF) dof = 1;
+  check(ok && wraps >= 1 && !dof, "STEP 1 every clock within 0x100-0x13F:  %u samples, %u wraps MAX to MIN%s", G_NS,
+        wraps, dof ? ", overflow set" : "");
+
+  emulator(0x200, 0x220, -5, 1);
+  adc_forced(1, 0, 20);
+  ok = G_NS >= 100;  wraps = 0;
+  for (unsigned i = 1; i < G_NS; i++){
+    unsigned a = d12(i - 1), b = d12(i);
+    if (b + 5 == a && b >= 0x200) continue;
+    if (a < 0x205 && b == 0x220){ wraps++; continue; }
+    ok = 0;
+  }
+  check(ok && wraps >= 2, "STEP -5 within 0x200-0x220, below MIN back to MAX:  %u samples, %u wraps", G_NS, wraps);
+
+  emulator(0x000, 0xFFF, 1, 4);
+  adc_forced(1, 0, 20);
+  ok = G_NS >= 100;
+  unsigned last = 0, steps = 0;
+  for (unsigned i = 1; i < G_NS; i++){
+    if (d12(i) == d12(i - 1)) continue;
+    if (((d12(i) - d12(i - 1)) & 0xFFF) != 1) ok = 0;
+    if (steps > 0 && i - last != 4) ok = 0;
+    last = i;
+    steps++;
+  }
+  check(ok && steps >= 20, "PERIOD 4:  one step every 4 clocks (%u steps)", steps);
+
+  req("ADC-3.1");
+  emulator(0x000, 0xFFF, 1, 1);
+  static const hw_u32_t PER[] = {1, 3, 7};
+  for (unsigned k = 0; k < 3; k++){
+    adc_forced(PER[k], 0, 20);
+    ok = G_NS >= 20;
+    for (unsigned i = 1; i < G_NS; i++) if (((d12(i) - d12(i - 1)) & 0xFFF) != PER[k]) ok = 0;
+    check(ok, "PERIOD %u:  samples %u clocks apart, in time order (%u samples)", PER[k], PER[k], G_NS);
+  }
+  cap_config(SCOPE_ADC, 0, 31, CAP_EDGE_RISE, 0, 0, 1, 0);   // no sample, so the capture never finishes
+  capture_arm(SCOPE_ADC);
+  busy_us(20);
+  capture_force(SCOPE_ADC);
+  busy_us(100);
+  hw_val_t cnt = rd(ADC(C_ADDR_CAP_COUNT));
+  check(cnt == 0, "PERIOD 0:  no samples (COUNT %u)", (unsigned) cnt);
+
+  req("ADC-3.2");
+  adc_forced(1, 10, 20);
+  check(G_NS > 11 && G_TP == G_NS - 11, "POST 10:  the trigger 10 samples before the end (%u of %u)", G_TP, G_NS);
+  adc_forced(1, 0, 2 * depth / 100 + 100);                 // longer than the buffer:  it wraps
+  ok = G_NS == depth && G_TP == depth - 1;
+  for (unsigned i = 1; i < G_NS; i++) if (((d12(i) - d12(i - 1)) & 0xFFF) != 1) ok = 0;
+  check(ok, "wrapped buffer:  %u of %u samples, in time order, the trigger last (%u)", G_NS, depth, G_TP);
+
+  req("ADC-2.1");
+  const unsigned T = 0x800, S = 0x10;
+  wr(ADC(C_ADDR_ADC_CMP_THRESH), T);
+  wr(ADC(C_ADDR_ADC_CMP_SWING), S);
+  for (int dir = 0; dir < 2; dir++){
+    emulator(0x7C0, 0x83F, dir == 0 ? 1 : -1, 1);
+    adc_forced(1, 0, 20);
+    unsigned bad = 0, high = 0, low = 0;
+    for (unsigned i = 0; i < G_NS; i++){
+      unsigned d = d12(i), l = (G_S[i] & ADC_CAP_LEVEL) ? 1 : 0;
+      if (d >= T + S + 2)      { if (!l) bad++; high++; }
+      else if (d + 2 <= T - S) { if (l) bad++; low++; }
+      else if (d >= T - S + 2 && d + 2 <= T + S){ if (l != (dir == 0 ? 0u : 1u)) bad++; }
+    }
+    check(G_NS >= 200 && bad == 0 && high && low, "ramp %s through the band:  level %s inside it (%u samples, %u wrong)",
+          dir == 0 ? "up" : "down", dir == 0 ? "low" : "high", G_NS, bad);
+  }
+  emulator(0x830, 0x830, 0, 0);
+  busy_us(10);
+  check_eq(rd(ADC(C_ADDR_ADC_CMP_LEVEL)) & 1, 1, "CMP_LEVEL held above the band");
+  emulator(0x7D0, 0x7D0, 0, 0);
+  busy_us(10);
+  check_eq(rd(ADC(C_ADDR_ADC_CMP_LEVEL)) & 1, 0, "CMP_LEVEL held below the band");
+
+  req("ADC-3.3");
+  emulator(0x7C0, 0x83F, 1, 1);
+  for (int e = 0; e < 2; e++){
+    cap_config(SCOPE_ADC, 1, ADC_CAP_LEVEL_BIT, e == 0 ? CAP_EDGE_RISE : CAP_EDGE_FALL, 0, 10, 1, 0);
+    capture_arm(SCOPE_ADC);
+    int done = cap_get(SCOPE_ADC, 100000) == 0;
+    unsigned a = G_TP > 0 ? (G_S[G_TP - 1] >> ADC_CAP_LEVEL_BIT) & 1 : 9, b = (G_S[G_TP] >> ADC_CAP_LEVEL_BIT) & 1;
+    check(done && G_TP > 0 && a == (e == 0 ? 0u : 1u) && b == (e == 0 ? 1u : 0u) && G_NS - 1 - G_TP == 10,
+          "%s edge of the comparator bit:  %u then %u at the trigger", e == 0 ? "rising" : "falling", a, b);
+  }
+  cap_config(SCOPE_ADC, 1, 20, CAP_EDGE_RISE, 0, 0, 1, 0);   // bit 20:  beyond the 14-bit sample
+  capture_arm(SCOPE_ADC);
+  busy_us(2000);
+  check((capture_status(SCOPE_ADC) & CAP_TRIGGERED) == 0, "a trigger bit beyond the sample never triggers");
+  hw_val_t t0 = timestamp();
+  capture_force(SCOPE_ADC);
+  hw_val_t t1 = timestamp();
+  check(cap_get(SCOPE_ADC, 100000) == 0, "FORCE:  the capture finishes");
+  check((hw_val_t) ((hw_val_t) G_TTS - t0) <= (hw_val_t) (t1 - t0), "FORCE:  the trigger timestamp 0x%08x within the "
+        "write (0x%08x-0x%08x)", (unsigned) G_TTS, (unsigned) t0, (unsigned) t1);
+
+  req("ADC-3.4");
+  cap_config(SCOPE_ADC, 1, 31, CAP_EDGE_RISE, 0, 10, 0, 0);
+  capture_arm(SCOPE_ADC);
+  busy_us(20);
+  t0 = timestamp();
+  capture_force(SCOPE_ADC);
+  t1 = timestamp();
+  int fin = cap_get(SCOPE_ADC, 100000) == 0;
+  check(fin && G_NS == 0, "acquisition disabled:  done, no samples (%u)", G_NS);
+  check((hw_val_t) ((hw_val_t) G_TTS - t0) <= (hw_val_t) (t1 - t0), "acquisition disabled:  the trigger timestamp");
+}
+
+// the logic analyzer on internal lanes:  nibbles A and B the ATC status (UCLK, BAUD, LEMO A, LEMO B), the same lane
+static void la_lanes(hw_u32_t lane_a, hw_u32_t lane_b){
+  for (unsigned n = 0; n < 8; n++)
+    wr(LA(C_ADDR_LA_MUX_SELECT_A + 4*n), n == 0 ? lane_a : (n == 1 ? lane_b : LA_LANE_ZERO));
+}
+
+static void la_forced(hw_u32_t period, hw_u32_t post, unsigned wait_us, hw_u32_t mode_bits, hw_u32_t phase){
+  wr(LA(C_ADDR_LA_PHASE), phase);
+  cap_config(SCOPE_LA, period, 31, CAP_EDGE_RISE, 0, post, 1, mode_bits);
+  capture_arm(SCOPE_LA);
+  busy_us(wait_us);
+  capture_force(SCOPE_LA);
+  cap_get(SCOPE_LA, 200000);
+}
+
+#define BAUD_BIT 0x2       // ATC status lower, bit 1
+
+static void check_la(void){
+  hw_u32_t depth = capture_depth(SCOPE_LA);
+  hw_val_t baud = rd(ATC(C_ADDR_ATC_CONFIG_BAUD));
+  la_lanes(LA_LANE_ATC_STATUS_LOWER, LA_LANE_ATC_STATUS_LOWER);
+
+  req("LA-2.1");
+  la_forced(1, 0, 20, 0, 0);
+  int same = G_NS >= 100, spaced = 1;
+  unsigned last = 0, n = 0;
+  for (unsigned i = 0; i < G_NS; i++){
+    if ((G_S[i] & 0xF) != ((G_S[i] >> 4) & 0xF)) same = 0;
+    if (G_S[i] & BAUD_BIT){ if (n > 0 && i - last != baud) spaced = 0; last = i; n++; }
+  }
+  check(same, "every sample:  nibbles A and B (the same lane) equal (%u samples)", G_NS);
+  check(spaced && n >= 5, "PERIOD 1:  BAUD every %u samples (%u strobes)", (unsigned) baud, n);
+  unsigned hits = 0, consistent = 1;
+  for (unsigned ph = 0; ph < baud && ph < 16; ph++){
+    la_forced(baud, 0, 50, LA_MODE_BAUD_LOCK, ph);
+    unsigned ones = 0;
+    for (unsigned i = 0; i < G_NS; i++) if (G_S[i] & BAUD_BIT) ones++;
+    if (G_NS < 10 || (ones != 0 && ones != G_NS)) consistent = 0;
+    if (ones == G_NS && G_NS) hits++;
+  }
+  check(consistent && hits == 1, "BAUD locked:  every PHASE samples the same point of the period, the strobe at "
+        "exactly one PHASE (%u)", hits);
+  wr(LA(C_ADDR_LA_PHASE), 0);
+  cap_config(SCOPE_LA, 0, 31, CAP_EDGE_RISE, 0, 0, 1, 0);    // no sample, so the capture never finishes
+  capture_arm(SCOPE_LA);
+  busy_us(20);
+  capture_force(SCOPE_LA);
+  busy_us(100);
+  hw_val_t cnt = rd(LA(C_ADDR_CAP_COUNT));
+  check(cnt == 0, "PERIOD 0:  no samples (COUNT %u)", (unsigned) cnt);
+
+  req("LA-2.2");
+  wr(LA(C_ADDR_LA_PHASE), 0);
+  cap_config(SCOPE_LA, 1, 1, CAP_EDGE_RISE, 0, 10, 1, 0);     // BAUD's rising edge
+  capture_arm(SCOPE_LA);
+  int done = cap_get(SCOPE_LA, 100000) == 0;
+  check(done && G_TP > 0 && (G_S[G_TP] & BAUD_BIT) && !(G_S[G_TP - 1] & BAUD_BIT) && G_NS - 1 - G_TP == 10,
+        "POST 10 after BAUD's rising edge:  trigger at %u of %u", G_TP, G_NS);
+  la_forced(1, 0, 2 * depth / 100 + 100, 0, 0);
+  spaced = G_NS == depth && G_TP == depth - 1;
+  n = 0;
+  for (unsigned i = 0; i < G_NS; i++)
+    if (G_S[i] & BAUD_BIT){ if (n > 0 && i - last != baud) spaced = 0; last = i; n++; }
+  check(spaced, "wrapped buffer:  %u of %u samples, BAUD regular throughout, the trigger last (%u)", G_NS, depth, G_TP);
+
+  req("LA-2.4");
+  cap_config(SCOPE_LA, 1, 31, CAP_EDGE_RISE, 0, 10, 0, 0);
+  capture_arm(SCOPE_LA);
+  busy_us(20);
+  hw_val_t t0 = timestamp();
+  capture_force(SCOPE_LA);
+  hw_val_t t1 = timestamp();
+  done = cap_get(SCOPE_LA, 100000) == 0;
+  check(done && G_NS == 0, "acquisition disabled:  done, no samples (%u)", G_NS);
+  check((hw_val_t) ((hw_val_t) G_TTS - t0) <= (hw_val_t) (t1 - t0), "acquisition disabled:  the trigger timestamp");
+}
+
+// the LA and the ADC capture together, with markers by pokes (to marker 1 only)
+static void check_monitors(void){
+  la_lanes(LA_LANE_ATC_STATUS_UPPER, LA_LANE_ZERO);            // nibble A:  markers M0-M3
+  wr(ATC(C_ADDR_ATC_DST_LEMO_A), 0);                           // no LEMO input on the markers (restored at the end)
+  wr(ATC(C_ADDR_ATC_DST_LEMO_B), 0);
+  wr(ATC(C_ADDR_ATC_DST_POKE_A), DST_MARKER(1));
+  emulator(0x000, 0xFFF, 1, 1);
+
+  req("MON-1.1");
+  wr(LA(C_ADDR_LA_PHASE), 0);
+  cap_config(SCOPE_LA, 1, 1, CAP_EDGE_RISE, 0, 20, 1, 0);      // M1's rising edge
+  capture_arm(SCOPE_LA);
+  busy_us(20);
+  wr(ATC(C_ADDR_ATC_POKE_A), 0);
+  int done = cap_get(SCOPE_LA, 100000) == 0;
+  unsigned ones = 0, other = 0;
+  for (unsigned i = 0; i < G_NS; i++){ if (G_S[i] & 0x2) ones++;  if (G_S[i] & 0xD) other++; }
+  check(done && ones == 1 && (G_S[G_TP] & 0x2), "the marker triggers the LA, recorded once at the trigger (%u)", ones);
+  check(other == 0, "markers 0, 2, 3 quiet (%u samples)", other);
+
+  req("MON-1.2");
+  cap_config(SCOPE_ADC, 1, 31, CAP_EDGE_RISE, 1, 20, 1, 0);    // the ADC on the LA's trigger
+  capture_arm(SCOPE_LA);
+  capture_arm(SCOPE_ADC);
+  busy_us(20);
+  wr(ATC(C_ADDR_ATC_POKE_A), 0);
+  int la_done = cap_get(SCOPE_LA, 100000) == 0;
+  uint64_t ts_la = G_TTS;
+  int adc_done = cap_get(SCOPE_ADC, 100000) == 0;
+  check(la_done && adc_done && G_TTS == ts_la, "marker -> LA -> ADC:  both captured, the same trigger timestamp "
+        "(0x%08x, 0x%08x)", (unsigned) ts_la, (unsigned) G_TTS);
+  req("ADC-3.3");
+  check(adc_done, "CROSS_TRIGGER_I:  the ADC triggers on the LA's trigger");
+
+  req("MON-1.2");
+  cap_config(SCOPE_LA, 1, 31, CAP_EDGE_RISE, 1, 20, 1, 0);     // both on the other's trigger
+  capture_arm(SCOPE_LA);
+  capture_arm(SCOPE_ADC);
+  busy_us(20);
+  capture_force(SCOPE_ADC);
+  la_done = cap_get(SCOPE_LA, 100000) == 0;
+  ts_la = G_TTS;
+  adc_done = cap_get(SCOPE_ADC, 100000) == 0;
+  uint64_t ts_adc = G_TTS;
+  check(la_done && adc_done && ts_adc == ts_la, "ADC FORCE -> LA, both cross triggers on:  both captured, the same "
+        "timestamp");
+  busy_us(100);
+  capture_force(SCOPE_ADC);
+  busy_us(100);
+  check(capture_trig_ts(SCOPE_LA) == ts_la && capture_trig_ts(SCOPE_ADC) == ts_adc,
+        "once per ARM:  a second FORCE changes neither trigger");
+  req("ADC-3.3");
+  check(la_done, "CROSS_TRIGGER_O:  the ADC's trigger reaches the LA");
+
+  req("MON-1.3");
+  cap_config(SCOPE_LA, 1, 1, CAP_EDGE_RISE, 0, 20, 0, 0);      // acquisition disabled, M1's rising edge
+  cap_config(SCOPE_ADC, 1, 31, CAP_EDGE_RISE, 1, 20, 1, 0);
+  capture_arm(SCOPE_LA);
+  capture_arm(SCOPE_ADC);
+  busy_us(20);
+  wr(ATC(C_ADDR_ATC_POKE_A), 0);
+  la_done = cap_get(SCOPE_LA, 100000) == 0;
+  unsigned la_n = G_NS;
+  adc_done = cap_get(SCOPE_ADC, 100000) == 0;
+  check(la_done && la_n == 0 && adc_done && G_NS > 0, "LA acquisition disabled:  no LA samples (%u), the ADC "
+        "captured (%u samples)", la_n, G_NS);
+  wr(ATC(C_ADDR_ATC_DST_POKE_A), 0);
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// counter saturation:  the RX test pattern on every UART with the DMA stalled (STARTS, UPDATES, LOST), and TX
+// streaming to every UART (STARTS, BEATS), for well over 65536 frames
+
+static void check_saturation(void){
+  rx_loopback(0);
+  for (unsigned u = 0; u < NUART; u++)
+    wr(RX_UART(u, C_ADDR_RX_UART_CONFIG), rx_config(0x0A, 0, RX_MODE_EDGE, RX_INPUT_PATTERN, 4));
+  wr(RX_COMMON + C_ADDR_RX_PATTERN_LOWER, 0x12345678);
+  wr(RX_COMMON + C_ADDR_RX_PATTERN_UPPER, 0x9ABCDEF0);
+  wr(RX_COMMON + C_ADDR_RX_PATTERN_DELAY, 0);
+  drain();
+  zero_rxtx_counts();
+  wr(RX_COMMON + C_ADDR_RX_PATTERN_CONFIG, 0x00000004);
+  wr(RX_COMMON + C_ADDR_RX_PATTERN_CONFIG, 0x00000104);       // frames back to back on every UART
+  uint64_t t0 = now_us();
+
+  unsigned sent = 0;
+  const unsigned PACKETS = 70000;
+  while (sent < PACKETS && now_us() - t0 < 3000000){
+    hw_addr_t bd = 0;
+    unsigned b = 0;
+    while (b < 64 && sent < PACKETS && dma_next_available_tx_bd(&bd)){
+      hw_ptr_t buf = dma_get_buffer(bd);
+      buf[0] = 0xFFFFFFFF;
+      buf[1] = 0x000000FF;
+      HW_FLUSH_DCACHE(buf, TX_PACKET_BYTES);
+      dma_add_tx_bd(bd);
+      b++;
+      sent++;
+    }
+    if (b) dma_tx_batch();
+  }
+  while (now_us() - t0 < 600000) ;                              // 600 ms:  about 90000 frames per UART
+  busy_us(5000);                                                // the TX FIFO empties
+  wr(RX_COMMON + C_ADDR_RX_PATTERN_DELAY, 0xFFFFFFFF);
+  busy_us(200);
+  wr(RX_COMMON + C_ADDR_RX_PATTERN_CONFIG, 0x00000000);
+
+  unsigned tx_sat = 0, rx_sat = 0;
+  hw_val_t beats0 = 0;
+  for (unsigned u = 0; u < NUART; u++){
+    tx_uart_status_t ts;
+    rx_uart_status_t us;
+    get_tx_uart_status(u, &ts);
+    get_rx_uart_status(u, &us);
+    if (ts.starts == 0xFFFF && ts.beats == 0xFFFF) tx_sat++;
+    if (us.starts == 0xFFFF && us.updates == 0xFFFF && us.lost == 0xFFFF) rx_sat++;
+    if (u == 0) beats0 = us.beats;
+  }
+  printf("INFO     saturation:  %u TX packets in %u ms;  RX BEATS of UART 0 %u (the stream stalled)\r\n", sent,
+         (unsigned) ((now_us() - t0) / 1000), (unsigned) beats0);
+  req("TX-3.4");
+  check(sent == PACKETS && tx_sat == NUART, "%u packets to every UART:  STARTS and BEATS at 0xFFFF on %u of 40", sent,
+        tx_sat);
+  req("RX-6.5");
+  check(rx_sat == NUART, "pattern on every UART, the stream stalled:  STARTS, UPDATES, LOST at 0xFFFF on %u of 40",
+        rx_sat);
+
+  // the stalled RX DMA:  set the rings up again, and empty what is left
+  rx_loopback(0);
+  init_rxtx_descriptor_ring_mode(RXTX_RING_BDS);
+  drain();
+  zero_rxtx_counts();
+}
+
+// ------------------------------------------------------------------------------------------------------------
 // report, server check, main
 
 static int report(void){
@@ -918,7 +1478,7 @@ int main(int argc, char ** argv){
   check_bus_writes();
   wr(SCOPE_TX + UART_BROADCAST + C_ADDR_TX_UART_CONFIG, 0x00000006);   // the default:  phase 6, no delay
   init_rxtx();
-  init_rxtx_descriptor_ring_mode(64);
+  init_rxtx_descriptor_ring_mode(RXTX_RING_BDS);
   check_one_packet();
   check_all_channels();
   check_bits();
@@ -930,6 +1490,13 @@ int main(int argc, char ** argv){
   check_heartbeat();
   check_markers();
   check_timestamp_restart();
+  check_trailer();
+  check_full_rate();
+  check_rx_modes();
+  check_adc();
+  check_la();
+  check_monitors();
+  check_saturation();
   restore_all();
   zero_rxtx_counts();
   return report();
