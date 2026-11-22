@@ -23,7 +23,7 @@ void pacman_write(uint32_t addr, uint32_t value){
   printf("DEBUG: pacman write: addr 0x%x value 0x%x \r\n", addr, value);
 
   // General purpose AXI-Lite hardware registers:
-  if (addr < PACMAN_MAX_OFFSET){
+  if (addr <= PACMAN_MAX_OFFSET){
     printf("DEBUG: pacman write: non-virtual reg write at offset 0x%x value 0x%x \r\n", addr, value);
     axil_write_register(addr, value);
     return;
@@ -154,15 +154,17 @@ void pacman_write(uint32_t addr, uint32_t value){
     case 0x1010: // 0x10XX
       // this is a request to send a reset pulse:
       if ((value&0x4)!=0){
-	// use Poke C register (mapped to G output) and enable all tiles
-	axil_write_register(0xE0C0, 0x3FF);
+	// poke B:  the legacy reset (G), to all tiles
+	axil_write_register(0xE0B0, 0x3FF);
       }
       return;
     case 0x1014:
-      // this is a request to set the pulse length of the reset signal
-      // Configure POKE C stimulus for G output, all ten tiles enabled, provided (12-bit) pulse length
-      tmp = 0x03FF0001 | ((value & 0xFFF)<<4);
-      axil_write_register(0xE118, tmp);
+      // This is a request to set the pulse length of the reset signal, in ASIC clock cycles.
+      // Adjust poke B's duration, using UART period to scale to clock cycles
+      tmp = (value & 0xFFF) * axil_read_register(0xE100);
+      if (tmp > 0xFFFF) tmp = 0xFFFF;
+      tmp = (tmp << 16) | (axil_read_register(0xE12C) & 0xFFFF);
+      axil_write_register(0xE12C, tmp);
       return;
     case 0x201C:
       // RX enables for UARTS 1-32
@@ -231,7 +233,7 @@ uint32_t pacman_read(uint32_t addr){
   printf("DEBUG: pacman read addr 0x%x\r\n",addr);
 
   // General purpose AXI-Lite hardware registers:
-  if (addr < PACMAN_MAX_OFFSET){
+  if (addr <= PACMAN_MAX_OFFSET){
     printf("DEBUG: pacman read: non-virtual reg read at address 0x%x \r\n", addr);
     return axil_read_register(addr);
   }

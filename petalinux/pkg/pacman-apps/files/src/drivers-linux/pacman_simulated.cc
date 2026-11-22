@@ -33,6 +33,11 @@ unsigned pacman_packet_count_rx(int clear){
   return tmp;
 }
 
+// the simulation never discards an incomplete RX packet
+unsigned pacman_rx_incomplete_packets(int){
+  return 0;
+}
+
 unsigned pacman_max_rx_pending(int clear){
   return 0;
 }

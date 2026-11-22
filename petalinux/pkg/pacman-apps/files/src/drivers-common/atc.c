@@ -25,8 +25,8 @@ void set_atc_default_config(){
   //POKE A destination configuration:  This is a SYNC pulse, H+T, duration 5
   axil_write_register(C_SCOPE_ATC + C_ADDR_ATC_DST_POKE_A, 0x0032FFC6);
 
-  //POKE B destination configuration:  This is a SYNC pulse, H+T, duration 5
-  axil_write_register(C_SCOPE_ATC + C_ADDR_ATC_DST_POKE_B, 0x0032FFC6);
+  //POKE B destination configuration:  The legacy reset (vspace 0x00101010/14), G, duration 1024
+  axil_write_register(C_SCOPE_ATC + C_ADDR_ATC_DST_POKE_B, 0x2800FFC1);
 
   //POKE C destination configuration:  This is an INTERNAL_RESET pulse, G, duration 24
   axil_write_register(C_SCOPE_ATC + C_ADDR_ATC_DST_POKE_C, 0x00F0FFC1);
@@ -134,6 +134,8 @@ void toggle_atc_destinations(){
     printf("INFO:  setting all destinations to zero (no output) \r\n");
     axil_write_register(C_SCOPE_ATC+C_ADDR_ATC_DST_LEMO_A,  0x0);
     axil_write_register(C_SCOPE_ATC+C_ADDR_ATC_DST_LEMO_B,  0x0);
+    axil_write_register(C_SCOPE_ATC+C_ADDR_ATC_DST_POKE_A,  0x0);
+    axil_write_register(C_SCOPE_ATC+C_ADDR_ATC_DST_POKE_B,  0x0);
     axil_write_register(C_SCOPE_ATC+C_ADDR_ATC_DST_POKE_C,  0x0);
     axil_write_register(C_SCOPE_ATC+C_ADDR_ATC_DST_POKE_D,  0x0);
     axil_write_register(C_SCOPE_ATC+C_ADDR_ATC_DST_LOGIC_A, 0x0);
@@ -142,10 +144,10 @@ void toggle_atc_destinations(){
     printf("INFO:  setting all destinations to default configuration \r\n");
     axil_write_register(C_SCOPE_ATC + C_ADDR_ATC_DST_LEMO_A, 0x0032FFC6);
     axil_write_register(C_SCOPE_ATC + C_ADDR_ATC_DST_LEMO_B, 0x0032FFC6);
-    axil_write_register(C_SCOPE_ATC + C_ADDR_ATC_DST_POKE_A, 0x00F0FFC1);
-    axil_write_register(C_SCOPE_ATC + C_ADDR_ATC_DST_POKE_B, 0x2080FFC1);
-    axil_write_register(C_SCOPE_ATC + C_ADDR_ATC_DST_POKE_C, 0x0032FFC6);
-    axil_write_register(C_SCOPE_ATC + C_ADDR_ATC_DST_POKE_D, 0x0032FFC6);
+    axil_write_register(C_SCOPE_ATC + C_ADDR_ATC_DST_POKE_A, 0x0032FFC6);
+    axil_write_register(C_SCOPE_ATC + C_ADDR_ATC_DST_POKE_B, 0x2800FFC1);
+    axil_write_register(C_SCOPE_ATC + C_ADDR_ATC_DST_POKE_C, 0x00F0FFC1);
+    axil_write_register(C_SCOPE_ATC + C_ADDR_ATC_DST_POKE_D, 0x2800FFC1);
     axil_write_register(C_SCOPE_ATC+C_ADDR_ATC_DST_LOGIC_A, 0x0);
     axil_write_register(C_SCOPE_ATC+C_ADDR_ATC_DST_LOGIC_B, 0x0);
   }

@@ -13,6 +13,9 @@
 #include "hw_access.h"
 #include "addr_conf.hh"
 #include "pacman.hh"
+#include "global.h"
+#include "version.h"
+#include "iic.h"
 
 using std::string;
 using std::vector;
@@ -108,7 +111,21 @@ inline std::string to_hex(unsigned val, unsigned width = 0, bool uppercase = tru
 // command handlers
 string handle_ping(const pacman_command_t&)                  { return "pong"; }
 
-string handle_report_version_details(const pacman_command_t&) { return "experimental"; }
+string handle_report_version_details(const pacman_command_t&) {
+  global_status_t gs;
+  char software[48], date[32], hash[32], build[48];
+  get_global_status(&gs);
+  get_software_version_string(software, sizeof(software));
+  get_synthesis_date_string(date, sizeof(date));
+  get_git_hash_string(hash, sizeof(hash));
+  get_build_string(gs.build_flags, build, sizeof(build));
+  std::ostringstream oss;
+  oss << "firmware " << gs.firmware_major << "." << gs.firmware_minor << "." << gs.firmware_patch
+      << " (" << build << ", git " << hash << ", built " << date << ", Vivado " << gs.vivado_major << "."
+      << gs.vivado_minor << ") for hardware " << gs.hardware_major << "." << gs.hardware_minor << "."
+      << gs.hardware_patch << ", software " << software;
+  return oss.str();
+}
 
 string handle_set_pacman_id(const pacman_command_t& cmd) {
   unsigned id = 0;
@@ -121,12 +138,40 @@ string handle_set_pacman_id(const pacman_command_t& cmd) {
 string handle_read_pacman_id(const pacman_command_t&){
   return std::to_string(PACMAN_ID);
 }
-string handle_set_vddd(const pacman_command_t& cmd) {
-  return "not yet implemented";
+// tiles by hardware version:  1v5 has 10, older boards (1v3, 1v4) have 8
+static bool is_1v5() {
+  global_status_t gs;
+  get_global_status(&gs);
+  return (gs.hardware_major == 1) && (gs.hardware_minor == 5);
 }
-string handle_set_vdda(const pacman_command_t& cmd) {
-  return "not yet implemented";
+static unsigned num_tiles() { return is_1v5() ? 10 : 8; }
+static string tile_error() {
+  return "ERROR: missing or invalid argument for tile (1-" + std::to_string(num_tiles()) + ")\n";
 }
+
+// tile rails:  linear from 0.5 V to 2.5 V, best effort only below 500 mV
+#define RAIL_MIN_MV 500
+#define RAIL_MAX_MV 2500
+// convert mv to DN following datasheet (PACMAN 1v5 only)
+static unsigned rail_dn(unsigned mv) { return (mv <= 150) ? 0 : ((mv - 150) * 65536 + 1250) / 2500; }
+
+static string set_rail(const pacman_command_t& cmd, const char* name, void (*set_dn)(hw_val_t, hw_val_t)) {
+  unsigned tile = 0, mv = 0;
+  if (!is_1v5())
+    return "ERROR: mV conversion is defined only for the PACMAN 1v5\n";
+  if ((!get_unsigned(cmd, "tile", tile)) || (tile == 0) || (tile > num_tiles()))
+    return tile_error();
+  if ((!get_unsigned(cmd, "mv", mv)) || (mv > RAIL_MAX_MV))
+    return "ERROR: missing or invalid argument for mv (0-" + std::to_string(RAIL_MAX_MV) + ")\n";
+  unsigned dn = rail_dn(mv);
+  set_dn(tile - 1, dn);
+  return "tile " + std::to_string(tile) + " " + name + " set to " + std::to_string(mv) + " mV (DAC "
+    + to_hex(dn, 4) + ")" + ((mv < RAIL_MIN_MV) ? ", best effort below " + std::to_string(RAIL_MIN_MV) + " mV" : "")
+    + "\n";
+}
+
+string handle_set_vddd(const pacman_command_t& cmd) { return set_rail(cmd, "VDDD", iic_set_vddd_dn); }
+string handle_set_vdda(const pacman_command_t& cmd) { return set_rail(cmd, "VDDA", iic_set_vdda_dn); }
 string handle_enable_tile_power(const pacman_command_t&){
   unsigned tmp = 0;
   tmp = axil_read_register(0xF010);
@@ -143,8 +188,8 @@ string handle_disable_tile_power(const pacman_command_t&){
 }
 string handle_enable_tile(const pacman_command_t& cmd) {
   unsigned tmp, tile = 1;
-  if ((!get_unsigned(cmd,"tile", tile))||(tile==0)||(tile>10))
-      return "ERROR: missing or invalid argument for tile\n";
+  if ((!get_unsigned(cmd,"tile", tile))||(tile==0)||(tile>num_tiles()))
+      return tile_error();
   tmp = axil_read_register(0xF010);
   tmp |= (0x1<<(tile-1));
   axil_write_register(0xF010, tmp);
@@ -152,24 +197,28 @@ string handle_enable_tile(const pacman_command_t& cmd) {
 }
 string handle_disable_tile(const pacman_command_t& cmd) {
   unsigned tmp, tile = 1;
-  if ((!get_unsigned(cmd,"tile", tile))||(tile==0)||(tile>10))
-      return "ERROR: missing or invalid argument for tile\n";
+  if ((!get_unsigned(cmd,"tile", tile))||(tile==0)||(tile>num_tiles()))
+      return tile_error();
   tmp = axil_read_register(0xF010);
   tmp &= ~(0x1<<(tile-1));
   axil_write_register(0xF010, tmp);
   return "tile " + std::to_string(tile) + " is disabled.\n";
 }
 
-string handle_read_vddd(const pacman_command_t& cmd) {
-  return "not yet implemented";
+static string read_rail(const pacman_command_t& cmd, const char* name, hw_val_t (*mon_mv)(hw_val_t)) {
+  unsigned tile = 0;
+  if ((!get_unsigned(cmd, "tile", tile)) || (tile == 0) || (tile > num_tiles()))
+    return tile_error();
+  return "tile " + std::to_string(tile) + " " + name + " " + std::to_string((unsigned) mon_mv(tile - 1)) + " mV\n";
 }
 
-string handle_read_vdda(const pacman_command_t& cmd) {
-  return "not yet implemented";
-}
+string handle_read_vddd(const pacman_command_t& cmd) { return read_rail(cmd, "VDDD", iic_mon_vddd_mv); }
+string handle_read_vdda(const pacman_command_t& cmd) { return read_rail(cmd, "VDDA", iic_mon_vdda_mv); }
 
 string handle_read_enables(const pacman_command_t&){
-  return "not yet implemented";
+  unsigned enables = axil_read_register(0xF010);
+  return string("tile power ") + ((enables & 0x00010000) ? "enabled" : "disabled") + ", tiles enabled "
+    + to_hex(enables & 0x3FF, 3) + "\n";
 }
 
 string handle_send_full_reset(const pacman_command_t& cmd) {
@@ -177,19 +226,8 @@ string handle_send_full_reset(const pacman_command_t& cmd) {
   if (!get_unsigned(cmd, "mask", mask))
     return "ERROR: invalid or missing argument for mask\n";
 
-  // update pulse duration for full reset (1023 cycles):
-  axil_write_register(0xE118, 0x03FF3FF5);
-  axil_write_register(0xE100, 0x00);
-  usleep(10);
-
-  // reset pulses triggered by poke C
-  axil_write_register(0xE0C0, mask);
-  usleep(100);
-
-  // set pulse duration back to default (internal reset, 8 cycles):
-  axil_write_register(0xE118, 0x03FF0085);
-  axil_write_register(0xE100, 0x00);
-  usleep(10);
+  // poke D:  full reset (configured by set_atc_default_config)
+  axil_write_register(0xE0D0, mask);
 
   return "full reset sent to " + to_hex(mask) + "\n";
 }
@@ -198,7 +236,7 @@ string handle_send_internal_reset(const pacman_command_t& cmd) {
   unsigned mask = 0;
   if (!get_unsigned(cmd, "mask", mask))
     return "ERROR: invalid or missing argument for mask\n";
-  // reset pulses triggered by poke C
+  // poke C:  internal reset (configured by set_atc_default_config)
   axil_write_register(0xE0C0, mask);
 
   return "internal reset sent to " + to_hex(mask) + "\n";
@@ -209,8 +247,8 @@ string handle_send_sync_timestamp(const pacman_command_t& cmd) {
   if (!get_unsigned(cmd, "mask", mask))
     return "ERROR: invalid or missing argument for mask\n";
 
-  // sync pulses are triggered by poke D
-  axil_write_register(0xE0D0, mask);
+  // poke A:  sync, H and the timestamp restart (configured by set_atc_default_config)
+  axil_write_register(0xE0A0, mask);
   return "sync timestamp sent to " + to_hex(mask) + "\n";
 }
 

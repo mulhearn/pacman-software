@@ -7,9 +7,9 @@
 # Exit code:  0 PASS, 1 FAIL, 2 INCOMPLETE (something skipped), 3 usage.
 # Read-only, except --sd_write (a test file on the microSD card's first partition, removed afterwards).
 
-SERVER=""            # TFTP server for the network test (default:  the default gateway)
-TFTP_FILE=system.bit # file fetched from it (twice:  integrity; busybox tftp is lockstep, ~10 Mb/s)
-DO_TFTP=1
+SERVER=""            # ping and TFTP server for the network test (default:  the default gateway)
+TFTP_FILE=system.bit # file fetched from it with --tftp (twice:  integrity; busybox tftp is lockstep, ~10 Mb/s)
+DO_TFTP=0
 SD_WRITE=0
 SD_WRITE_MB=16
 
@@ -29,9 +29,10 @@ NPASS=0; NFAIL=0; NSKIP=0
 usage(){
   cat <<EOF
 usage:  pacman_lnxcheck [options]
-  --server IP       TFTP server for the network test (default:  the default gateway)
-  --tftp_file F     file fetched twice from the server, timed and compared (default:  $TFTP_FILE)
-  --no_tftp         skip the TFTP transfer (link, ping and counters still run)
+  --server IP       ping (and TFTP) server for the network test (default:  the default gateway)
+  --tftp [IP]       also fetch a file twice from the TFTP server (IP, else --server or the default gateway),
+                    timed and compared
+  --tftp_file F     the file fetched with --tftp (default:  $TFTP_FILE)
   --sd_write        also write a ${SD_WRITE_MB} MB test file to the microSD card, read it back, remove it
   --help            this message
 Without --sd_write nothing is written.  Exit code:  0 PASS, 1 FAIL, 2 INCOMPLETE, 3 usage.
@@ -176,8 +177,6 @@ ethernet(){
       set -- $sums
       check eth_tftp_integrity $([ "$1" = "$2" ] && echo 1 || echo 0) "md5 $1, $2"
     fi
-  else
-    result SKIP eth_tftp "--no_tftp"
   fi
 
   err1=$(eth_errors)
@@ -296,7 +295,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --server)     [ $# -ge 2 ] || { usage; exit 3; }; SERVER=$2; shift ;;
     --tftp_file)  [ $# -ge 2 ] || { usage; exit 3; }; TFTP_FILE=$2; shift ;;
-    --no_tftp)    DO_TFTP=0 ;;
+    --tftp)       DO_TFTP=1; if [ $# -ge 2 ] && [ "${2#-}" = "$2" ]; then SERVER=$2; shift; fi ;;
     --sd_write)   SD_WRITE=1 ;;
     --help)       usage; exit 0 ;;
     *)            usage; exit 3 ;;

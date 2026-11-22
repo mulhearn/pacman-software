@@ -198,7 +198,7 @@ int main(int argc, char* argv[]){
       // send reply:
       msg_ready = false;
       static zmq_msg_t zmq_rep;
-      zmq_msg_init_data(&zmq_rep, &rep_msg, total_message_size(&req_msg), clear_msg, NULL);
+      zmq_msg_init_data(&zmq_rep, &rep_msg, total_message_size(&rep_msg), clear_msg, NULL);
       zmq_msg_send(&zmq_rep, rep_socket, 0);
       while (!msg_ready) { usleep(1000); }
       zmq_msg_close(&zmq_rep);
